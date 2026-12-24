@@ -6,6 +6,7 @@ Security hardening:
 - Limit params capped
 - Static files resolved from PROJECT_ROOT
 - Audit log endpoint for operational visibility
+- Rate limiting via slowapi (Mejora #9): 60req/min read, 10req/min control
 """
 
 from __future__ import annotations
@@ -22,6 +23,9 @@ from fastapi import Depends, FastAPI, Query, Request, WebSocket, WebSocketDiscon
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
+from slowapi.util import get_remote_address
 
 from config.settings import settings
 from core.audit_logger import AuditLogger
@@ -34,12 +38,27 @@ app = FastAPI(
     title="Trading Bot API",
     version="3.0.0",
     docs_url=None,      # Disable Swagger UI in production
-    redoc_url=None,      # Disable ReDoc in production
-    openapi_url=None,    # Disable OpenAPI schema endpoint
+    redoc_url=None,     # Disable ReDoc in production
+    openapi_url=None,   # Disable OpenAPI schema endpoint
 )
 
 # Track boot time for uptime metric
 _START_TIME = time.time()
+
+# ── Mejora #9: Rate Limiting ──────────────────────────────────
+# 60 req/min para endpoints de lectura
+# 10 req/min para endpoints de control (login, domain start/stop, config)
+limiter = Limiter(key_func=get_remote_address, default_limits=["200/minute"])
+app.state.limiter = limiter
+app.add_exception_handler(
+    RateLimitExceeded,
+    lambda req, exc: JSONResponse(
+        status_code=429,
+        content={"error": "rate_limit_exceeded",
+                 "message": "Too many requests. Please slow down.",
+                 "retry_after": "60s"},
+    ),
+)
 
 # CORS — restrict to localhost + tunnel origins only
 app.add_middleware(
@@ -129,7 +148,8 @@ def get_audit() -> AuditLogger | None:
 # ------------------------------------------------------------------
 
 @app.post("/api/login")
-async def login(body: dict):
+@limiter.limit("10/minute")
+async def login(request: Request, body: dict):
     """Login with API key, returns JWT token.
     Never reveals whether the key format is wrong vs nonexistent.
     """
@@ -138,7 +158,8 @@ async def login(body: dict):
     return {"token": create_token()}
 
 @app.post("/api/demo")
-async def login_demo():
+@limiter.limit("5/minute")
+async def login_demo(request: Request):
     """Demo token — disabled by default. Set ALLOW_DEMO_MODE=true in .env to enable."""
     if not settings.dashboard.allow_demo:
         return JSONResponse(status_code=403, content={"error": "Demo mode is disabled"})
@@ -166,7 +187,8 @@ async def get_config_status():
     }
 
 @app.post("/api/config")
-async def save_configuration(body: dict):
+@limiter.limit("5/minute")
+async def save_configuration(request: Request, body: dict):
     """Save user configuration only after strict external API verification."""
     import dotenv
     from fastapi import HTTPException
@@ -273,7 +295,8 @@ async def get_oracle_status(auth: dict = Depends(require_auth)):
     }
 
 @app.get("/api/status")
-async def get_status(auth: dict = Depends(require_auth)):
+@limiter.limit("60/minute")
+async def get_status(request: Request, auth: dict = Depends(require_auth)):
     """Bot status — sanitized, no error details exposed."""
     db = get_db()
     status = await db.get_status()
@@ -394,7 +417,8 @@ class _DomainBody(_BaseModel):
 
 
 @app.post("/api/domain/start")
-async def domain_start(body: _DomainBody, auth: dict = Depends(require_auth)):
+@limiter.limit("10/minute")
+async def domain_start(request: Request, body: _DomainBody, auth: dict = Depends(require_auth)):
     """Start a trading domain as a background task (no process restart needed)."""
     d = body.domain.lower().strip()
     if d not in ("stocks",):
@@ -406,7 +430,8 @@ async def domain_start(body: _DomainBody, auth: dict = Depends(require_auth)):
 
 
 @app.post("/api/domain/stop")
-async def domain_stop(body: _DomainBody, auth: dict = Depends(require_auth)):
+@limiter.limit("10/minute")
+async def domain_stop(request: Request, body: _DomainBody, auth: dict = Depends(require_auth)):
     """Stop a running trading domain gracefully."""
     d = body.domain.lower().strip()
     stopped, msg = await domain_manager.stop_domain(d)
