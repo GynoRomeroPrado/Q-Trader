@@ -37,6 +37,7 @@ from core.paper_wallet import PaperWallet
 from core.risk_manager import RiskManager
 from core.sentiment_oracle import SentimentOracle
 from core.strategy_base import OrderBookStrategy, Signal
+from core.vpin_calculator import VPINCalculator  # Mejora #1
 
 logger = logging.getLogger(__name__)
 
@@ -165,6 +166,13 @@ class TradeExecutor:
 
         # Alert Manager (Telegram)
         self._alert = AlertManager()
+
+        # Mejora #1: VPIN Calculator — detector de toxicidad de flujo
+        self.vpin_calc = VPINCalculator(
+            bucket_size=getattr(settings.trading, "vpin_bucket_size", 50.0),
+            n_buckets=getattr(settings.trading, "vpin_n_buckets", 50),
+            toxicity_threshold=getattr(settings.trading, "vpin_toxicity_threshold", 0.70),
+        )
 
         # Build LangGraph Engine (cold-path only — not used in tick loop)
         self.agent_graph = self._build_graph() if _HAS_LANGGRAPH else None
@@ -411,6 +419,21 @@ class TradeExecutor:
         if decision.signal == Signal.HOLD:
             return False
 
+        # Mejora #1: VPIN guard — skip trade when flow is toxic
+        if self.vpin_calc.is_flow_toxic():
+            logger.warning(
+                f"VPIN tóxico ({self.vpin_calc.vpin:.3f} >= {self.vpin_calc.toxicity_threshold}) "
+                f"— trade skipped (adverse selection risk)"
+            )
+            if self._audit:
+                await self._audit.log_action(
+                    source="VPINCalculator",
+                    action="VPIN_TOXIC_SKIP",
+                    detail=self.vpin_calc.get_status(),
+                    level="WARNING",
+                )
+            return False
+
         passed = await self._risk.validate(decision.signal, self.symbol)
 
         # Fire Telegram alert when drawdown kill-switch activates
@@ -434,6 +457,7 @@ class TradeExecutor:
                     "signal": decision.signal.value,
                     "passed": passed,
                     "open_trades": self._risk.open_trades,
+                    "vpin": self.vpin_calc.vpin,
                 },
                 level="INFO" if passed else "WARNING",
             )
